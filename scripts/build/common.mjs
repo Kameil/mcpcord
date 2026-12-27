@@ -160,6 +160,15 @@ export const globPlugins = kind => ({
 
         build.onLoad({ filter, namespace: "import-plugins" }, async () => {
             const pluginDirs = ["plugins/_api", "plugins/_core", "plugins", "userplugins"];
+            const isMinimal = process.env.VENCORD_MINIMAL === "1";
+            const minimalKeep = new Set([
+                "crashHandler",
+                "noDeepLinks.web",
+                "webContextMenus.web",
+                "webKeybinds.web",
+                "webScreenShareFixes.web",
+                ...(process.env.VENCORD_KEEP_PLUGINS?.split(",").map(s => s.trim()).filter(Boolean) ?? [])
+            ]);
             let code = "";
             let pluginsCode = "\n";
             let metaCode = "\n";
@@ -175,6 +184,10 @@ export const globPlugins = kind => ({
                     const fileName = file.name;
                     if (fileName.startsWith("_") || fileName.startsWith(".")) continue;
                     if (fileName === "index.ts") continue;
+
+                    if (isMinimal && dir === "plugins" && !minimalKeep.has(fileName)) {
+                        continue;
+                    }
 
                     const target = getPluginTarget(fileName);
 
