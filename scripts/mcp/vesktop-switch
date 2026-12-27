@@ -1,0 +1,51 @@
+#!/usr/bin/env bash
+set -euo pipefail
+TARGET="${1:-}"
+node -e '
+const http = require("http");
+const targetName = process.argv[1];
+http.get("http://127.0.0.1:9222/json/list", res => {
+  let d = ""; res.on("data", c => d += c);
+  res.on("end", async () => {
+    const pages = JSON.parse(d);
+    const page = pages.find(p => p.type === "page");
+    if (!page) { console.error("Vesktop page not found"); process.exit(1); }
+    const ws = new WebSocket(page.webSocketDebuggerUrl);
+    let id = 1;
+    const send = (method, params={}) => new Promise((resolve, reject) => {
+      const msgId = id++;
+      const onMsg = ev => {
+        const m = JSON.parse(ev.data);
+        if (m.id === msgId) { ws.removeEventListener("message", onMsg); m.error ? reject(m.error) : resolve(m.result); }
+      };
+      ws.addEventListener("message", onMsg);
+      ws.send(JSON.stringify({ id: msgId, method, params }));
+    });
+    ws.addEventListener("open", async () => {
+      const r = await send("Runtime.evaluate", {
+        expression: `(() => {
+          const ms = window.Vencord?.Webpack?.findStore?.("MultiAccountStore");
+          const users = ms?.getUsers?.() || [];
+          const want = ${JSON.stringify(targetName)};
+          if (!want) {
+            const cur = window.Vencord?.Webpack?.findStore?.("UserStore")?.getCurrentUser?.();
+            return JSON.stringify({ current: cur?.username, accounts: users.map(u => ({ id: u.id, username: u.username, valid: u.tokenStatus === 2 })) });
+          }
+          const target = users.find(u => u.username.toLowerCase().includes(want.toLowerCase()) || u.id === want);
+          if (!target) return JSON.stringify({ error: "Account not found", available: users.map(u => u.username) });
+          if (target.tokenStatus !== 2) return JSON.stringify({ error: "Saved session expired", username: target.username });
+          const sw = window.Vencord?.Webpack?.findByProps?.("switchAccountToken");
+          const auth = window.Vencord?.Webpack?.findByProps?.("getToken", "setToken");
+          const t = auth?.getToken?.(target.id);
+          if (!sw || !t) return JSON.stringify({ error: "Switch API unavailable" });
+          sw.switchAccountToken(t);
+          return JSON.stringify({ switchedTo: target.username, id: target.id });
+        })()`,
+        returnByValue: true
+      });
+      console.log(r.result.value);
+      ws.close();
+    });
+  });
+});
+' "$TARGET"

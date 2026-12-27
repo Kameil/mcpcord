@@ -1,0 +1,12 @@
+[Desktop Entry]
+Name=Vesktop (MCP + Leve)
+Exec=/home/raco/.local/bin/vesktop-mcp %U
+Terminal=false
+Type=Application
+Icon=vesktop
+StartupWMClass=vesktop
+GenericName=Internet Messenger
+Categories=Network;
+Keywords=discord;vencord;vesktop;mcp;
+Comment=Vesktop com Vencord leve e remote debugging local para MCP
+MimeType=x-scheme-handler/discord

@@ -1,0 +1,17 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+exec /usr/bin/vesktop \
+    --remote-debugging-port=9222 \
+    --remote-debugging-address=127.0.0.1 \
+    --disable-background-networking \
+    --disable-component-update \
+    --disable-breakpad \
+    --disable-smooth-scrolling \
+    --disable-gpu-memory-buffer-video-frames \
+    --disable-features=SpareRendererForSitePerProcess,BackForwardCache \
+    --renderer-process-limit=1 \
+    --disk-cache-size=16777216 \
+    --media-cache-size=16777216 \
+    --js-flags="--max-old-space-size=384 --optimize-for-size" \
+    "$@"
