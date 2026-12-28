@@ -722,6 +722,16 @@ export async function sendAndWaitReply(
     const needle = contains ? contains.toLowerCase() : null;
     const meId = UserStore?.getCurrentUser?.()?.id ?? null;
     const authorFilter = fromAuthorId ? String(fromAuthorId).trim() : null;
+    const beforeLastId = MessageStore?.getLastMessage?.(cid)?.id ?? null;
+
+    const isNewerSnowflake = (candidateId: string, refId: string | null): boolean => {
+        if (!refId) return true;
+        try {
+            return BigInt(candidateId) > BigInt(refId);
+        } catch {
+            return candidateId > refId;
+        }
+    };
 
     let pacedWaitMs = 0;
     if (minInterval > 0) {
@@ -743,12 +753,13 @@ export async function sendAndWaitReply(
         const msg = ev?.message;
         if (!msg || msg.channel_id !== cid) return false;
         if (meId && msg.author?.id === meId) {
-            if (!sentMessageId && (msg.content ?? "") === text) {
+            if (!sentMessageId && (msg.content ?? "") === text && isNewerSnowflake(msg.id, beforeLastId)) {
                 sentMessageId = msg.id;
             }
             return false;
         }
-        if (sentMessageId && msg.id === sentMessageId) return false;
+        if (!isNewerSnowflake(msg.id, beforeLastId)) return false;
+        if (sentMessageId && !isNewerSnowflake(msg.id, sentMessageId)) return false;
         if (authorFilter && msg.author?.id !== authorFilter) return false;
         const hay = buildSearchHaystack(msg);
         if (CAPTCHA_RE.test(hay)) {
