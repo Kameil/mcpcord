@@ -28,6 +28,7 @@ const WRITE_TOOLS = new Set([
   "switch_account",
   "send_chat_message",
   "send_message",
+  "send_and_wait_reply",
   "edit_message",
   "delete_message",
   "react_message",
@@ -53,6 +54,7 @@ const WRITE_TOOLS = new Set([
 const GUILD_SCOPED_WRITE_TOOLS = new Set([
   "send_chat_message",
   "send_message",
+  "send_and_wait_reply",
   "edit_message",
   "delete_message",
   "react_message",
@@ -191,7 +193,7 @@ function createCDPClient() {
   }
 
   async function callBridge(method, args = [], timeoutMs = CDP_CALL_TIMEOUT_MS) {
-    const serializedArgs = args.map((a) => JSON.stringify(a)).join(", ");
+    const serializedArgs = args.map((a) => (a === undefined ? "null" : JSON.stringify(a))).join(", ");
     return evalInPage(
       `(async () => {
         const b = window.Vencord?.Api?.McpBridge;
@@ -279,14 +281,14 @@ const TOOLS = [
   },
   {
     name: "open_channel",
-    description: "Navigate Vesktop to a Discord guild channel or DM channel.",
+    description: "Navigate Vesktop to a Discord guild channel or DM channel (guild_id is resolved automatically if omitted).",
     inputSchema: {
       type: "object",
       properties: {
-        guild_id: { type: "string", description: "Guild ID or '@me' for DMs." },
+        guild_id: { type: "string", description: "Optional Guild ID or '@me' for DMs (auto-resolved from ChannelStore when omitted)." },
         channel_id: { type: "string", description: "Channel ID." },
       },
-      required: ["guild_id", "channel_id"],
+      required: ["channel_id"],
       additionalProperties: false,
     },
   },
@@ -370,12 +372,33 @@ const TOOLS = [
   },
   {
     name: "send_message",
-    description: "Send a message directly to any channel via Discord's MessageActions (supports replies without switching channels).",
+    description: "Send a message directly to any channel via Discord's MessageActions (supports replies without switching channels; fast timeout guard prevents hangs after account switching).",
     inputSchema: {
       type: "object",
       properties: {
         text: { type: "string", description: "Message content to send." },
         channel_id: { type: "string", description: "Optional channel ID (defaults to currently open channel)." },
+        reply_to_message_id: { type: "string", description: "Optional message ID to reply to." },
+        mention_replied_user: { type: "boolean", description: "Ping the replied user (default false)." },
+        timeout_ms: { type: "number", description: "Max time to wait for send acknowledgement (default 8000ms)." },
+      },
+      required: ["text"],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "send_and_wait_reply",
+    description: "Send a bot command and wait for a fresh reply (reads content, embeds, and Components V2 text), automatically flagging cooldown (⏳) or captcha, with optional pacing and confirm button auto-click.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        text: { type: "string", description: "Message/command content to send." },
+        channel_id: { type: "string", description: "Optional channel ID (defaults to currently open channel)." },
+        from_author_id: { type: "string", description: "Optional bot/user ID to match reply from." },
+        contains: { type: "string", description: "Optional case-insensitive substring to match in reply content, embeds, or Components V2 text." },
+        timeout_ms: { type: "number", description: "Max wait time for reply in ms (default 12000, max 30000)." },
+        confirm_button: { type: "string", description: "Optional button label substring to click on the reply (aborted on cooldown/captcha)." },
+        min_interval_ms: { type: "number", description: "Optional per-channel cooldown spacing in ms (e.g. 7500)." },
         reply_to_message_id: { type: "string", description: "Optional message ID to reply to." },
         mention_replied_user: { type: "boolean", description: "Ping the replied user (default false)." },
       },
@@ -908,10 +931,21 @@ async function handleToolCall(name, args = {}) {
       return cdp.callBridge("listDms", [args.filter || "", args.limit ?? 30]);
 
     case "open_channel": {
-      const path = `/channels/${encodeURIComponent(args.guild_id)}/${encodeURIComponent(args.channel_id)}`;
+      const cid = String(args.channel_id || "").trim();
+      if (!cid) throw new Error("channel_id is required");
+      let gid = String(args.guild_id || "").trim();
+      let res = null;
       if (await cdp.hasBridge()) {
-        await cdp.callBridge("openChannel", [args.guild_id, args.channel_id]);
+        res = await cdp.callBridge("openChannel", [gid || null, cid]);
+        gid = res?.guildId || gid || "@me";
       } else {
+        if (!gid) {
+          gid = await cdp.evalInPage(`(() => {
+            const cs = window.Vencord?.Webpack?.findStore?.("ChannelStore");
+            return cs?.getChannel?.(${JSON.stringify(cid)})?.guild_id || "@me";
+          })()`);
+        }
+        const path = `/channels/${encodeURIComponent(gid)}/${encodeURIComponent(cid)}`;
         await cdp.evalInPage(`(() => {
           const nav = window.Vencord?.Webpack?.findByProps?.("transitionTo");
           if (nav) nav.transitionTo(${JSON.stringify(path)});
@@ -923,7 +957,8 @@ async function handleToolCall(name, args = {}) {
         const cnt = await cdp.evalInPage(`document.querySelectorAll("li[id^=chat-messages-]").length`);
         if (cnt > 0) break;
       }
-      return { url: "https://discord.com" + path, guildId: args.guild_id, channelId: args.channel_id };
+      const path = `/channels/${encodeURIComponent(gid)}/${encodeURIComponent(cid)}`;
+      return res || { url: "https://discord.com" + path, guildId: gid, channelId: cid };
     }
 
     case "open_dm":
@@ -974,7 +1009,28 @@ async function handleToolCall(name, args = {}) {
         args.channel_id || "",
         args.reply_to_message_id || "",
         Boolean(args.mention_replied_user),
+        args.timeout_ms ?? 8000,
       ]);
+
+    case "send_and_wait_reply": {
+      const timeoutMs = Math.min(Math.max(Number(args.timeout_ms || 12000), 1000), 30000);
+      const minIntervalMs = Math.min(Math.max(Number(args.min_interval_ms || 0), 0), 30000);
+      return cdp.callBridge(
+        "sendAndWaitReply",
+        [
+          args.text,
+          args.channel_id || "",
+          args.from_author_id || "",
+          args.contains || "",
+          timeoutMs,
+          args.confirm_button || "",
+          minIntervalMs,
+          args.reply_to_message_id || "",
+          Boolean(args.mention_replied_user),
+        ],
+        timeoutMs + minIntervalMs + (args.confirm_button ? 12000 : 8000)
+      );
+    }
 
     case "send_chat_message": {
       const text = String(args.text || "");
@@ -1188,7 +1244,7 @@ rl.on("line", async (line) => {
     respond(id, {
       protocolVersion: "2024-11-05",
       capabilities: { tools: {}, resources: {} },
-      serverInfo: { name: "vesktop-control", version: "2.0.0" },
+      serverInfo: { name: "vesktop-control", version: "2.1.0" },
     });
   } else if (method === "notifications/initialized") {
     // No response needed

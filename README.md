@@ -1,6 +1,6 @@
 # mcpcord
 
-A lightweight Vencord/Vesktop fork with a **built-in MCP server** (`McpBridge v2.0.0` — 47 tools, 8 resources, and 3 templates) and a minimal build mode (`VENCORD_MINIMAL=1`) to significantly reduce RAM usage.
+A lightweight Vencord/Vesktop fork with a **built-in MCP server** (`McpBridge v2.1.0` — 48 tools, 8 resources, and 3 templates) and a minimal build mode (`VENCORD_MINIMAL=1`) to significantly reduce RAM usage.
 
 ## What's included
 
@@ -83,7 +83,7 @@ vesktop-switch <username-or-id>
 
 - **Accounts:** `list_accounts`, `switch_account`, `get_user_info`, `set_status`
 - **Navigation:** `list_guilds`, `list_channels`, `list_dms`, `open_channel`, `open_dm`, `get_current_context`
-- **Messages:** `read_recent_messages`, `search_messages`, `send_chat_message`, `send_message`, `react_message`, `click_message_button`
+- **Messages:** `read_recent_messages` (with recursive Components V2 text extraction), `search_messages`, `send_chat_message`, `send_message`, `send_and_wait_reply`, `react_message`, `click_message_button`
 - **Vencord:** `get_vencord_info`, `list_plugins`, `set_plugin_enabled`, `list_themes`, `show_toast`
 
 See [scripts/mcp/README.md](scripts/mcp/README.md) for more details.

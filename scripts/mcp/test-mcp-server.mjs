@@ -96,7 +96,11 @@ function startMockCdpServer() {
           if (expr.includes("Boolean(window.Vencord?.Api?.McpBridge)")) {
             value = true;
           } else if (expr.includes('b["getContext"]')) {
-            value = { bridgeVersion: "2.0.0", user: { id: "1", username: "tester" } };
+            value = { bridgeVersion: "2.1.0", user: { id: "1", username: "tester" } };
+          } else if (expr.includes('b["openChannel"]')) {
+            value = { url: "https://discord.com/channels/999/123", guildId: "999", channelId: "123" };
+          } else if (expr.includes('b["sendAndWaitReply"]')) {
+            value = { sent: true, sentMessageId: "m1", cooldownDetected: false, captchaDetected: false, reply: { id: "m2", renderedText: "ok" } };
           } else if (expr.includes('b["getQuickCss"]')) {
             value = { enabled: true, css: "body { color: red; }" };
           } else if (expr.includes('b["listChannels"]')) {
@@ -169,7 +173,7 @@ async function run() {
     // 1. Initialize
     const initRes = await client.request("initialize");
     assert.equal(initRes.result.serverInfo.name, "vesktop-control");
-    assert.equal(initRes.result.serverInfo.version, "2.0.0");
+    assert.equal(initRes.result.serverInfo.version, "2.1.0");
     assert.ok(initRes.result.capabilities.tools);
     assert.ok(initRes.result.capabilities.resources);
 
@@ -185,6 +189,7 @@ async function run() {
       "list_dms",
       "read_recent_messages",
       "send_message",
+      "send_and_wait_reply",
       "click_message_button",
       "wait_for_message",
       "get_vencord_info",
@@ -207,7 +212,26 @@ async function run() {
     // 4. Bridge tool call & resource reads
     const ctxRes = await client.request("tools/call", { name: "get_current_context", arguments: {} });
     assert.ok(!ctxRes.result.isError);
-    assert.equal(JSON.parse(ctxRes.result.content[0].text).bridgeVersion, "2.0.0");
+    assert.equal(JSON.parse(ctxRes.result.content[0].text).bridgeVersion, "2.1.0");
+
+    // open_channel without guild_id should never emit bare undefined in JS expression
+    const openRes = await client.request("tools/call", { name: "open_channel", arguments: { channel_id: "123" } });
+    assert.ok(!openRes.result.isError);
+    assert.equal(JSON.parse(openRes.result.content[0].text).guildId, "999");
+
+    // send_and_wait_reply works and is blocked in readonly mode
+    const sawRes = await client.request("tools/call", {
+      name: "send_and_wait_reply",
+      arguments: { text: "ping", channel_id: "123", from_author_id: "bot1" },
+    });
+    assert.ok(!sawRes.result.isError);
+    assert.equal(JSON.parse(sawRes.result.content[0].text).reply.renderedText, "ok");
+
+    const sawBlocked = await readonlyClient.request("tools/call", {
+      name: "send_and_wait_reply",
+      arguments: { text: "ping", channel_id: "123" },
+    });
+    assert.equal(sawBlocked.result.isError, true);
 
     const cssRes = await client.request("resources/read", { uri: "vencord://quickcss" });
     assert.equal(cssRes.result.contents[0].mimeType, "text/css");

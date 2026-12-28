@@ -45,7 +45,10 @@ import { patches } from "@webpack/patcher";
 
 import gitHash from "~git-hash";
 
-export const BRIDGE_VERSION = "2.0.0";
+export const BRIDGE_VERSION = "2.1.0";
+
+const lastCommandAtByChannel = new Map<string, number>();
+const CAPTCHA_RE = /verify\.poketwo\.net|whoa there|\bcaptcha\b/i;
 
 const OPTION_TYPE_NAMES: Record<number, string> = {
     [OptionType.STRING]: "STRING",
@@ -114,73 +117,127 @@ function serializeUser(u: User | null | undefined) {
     };
 }
 
+function extractComponentTextFromRaw(nodes: any): string {
+    if (!Array.isArray(nodes)) return "";
+    const parts: string[] = [];
+    const walk = (node: any) => {
+        if (!node || typeof node !== "object") return;
+        if (node.type === 10 && typeof node.content === "string" && node.content.trim()) {
+            parts.push(node.content.trim());
+        }
+        if (Array.isArray(node.components)) {
+            for (const child of node.components) walk(child);
+        }
+        if (node.accessory) walk(node.accessory);
+    };
+    for (const root of nodes) walk(root);
+    return parts.join("\n");
+}
+
+function buildSearchHaystack(msg: any): string {
+    const embedText = (msg?.embeds ?? []).map((e: any) => {
+        const fields = Array.isArray(e.fields)
+            ? e.fields.map((f: any) => `${f.rawName ?? f.name ?? ""} ${f.rawValue ?? f.value ?? ""}`).join(" ")
+            : "";
+        return `${e.rawTitle ?? e.title ?? ""} ${e.rawDescription ?? e.description ?? ""} ${fields} ${e.footer?.text ?? ""}`;
+    }).join(" ");
+    const compText = extractComponentTextFromRaw(msg?.components);
+    return [msg?.content ?? "", embedText, compText].filter(Boolean).join("\n");
+}
+
 function extractComponents(msg: Message) {
     const buttons: Array<{ row: number; index: number; label: string; customId: string | null; style: number | null; disabled: boolean; url: string | null; }> = [];
     const selects: Array<{ row: number; customId: string | null; placeholder: string | null; disabled: boolean; options: Array<{ label: string; value: string; description: string | null; }>; }> = [];
+    const textParts: string[] = [];
     const rows = (msg as any).components;
-    if (!Array.isArray(rows)) return { buttons, selects };
+    if (!Array.isArray(rows)) return { buttons, selects, componentText: "" };
 
     let buttonIdx = 0;
-    rows.forEach((row: any, rowIdx: number) => {
-        const items = Array.isArray(row?.components) ? row.components : [row];
-        for (const comp of items) {
-            if (!comp) continue;
-            if (comp.type === 2) {
-                buttons.push({
-                    row: rowIdx,
-                    index: buttonIdx++,
-                    label: comp.label ?? comp.emoji?.name ?? "",
-                    customId: comp.customId ?? comp.custom_id ?? null,
-                    style: comp.style ?? null,
-                    disabled: Boolean(comp.disabled),
-                    url: comp.url ?? null
-                });
-            } else if (comp.type === 3 || (comp.type >= 5 && comp.type <= 8)) {
-                selects.push({
-                    row: rowIdx,
-                    customId: comp.customId ?? comp.custom_id ?? null,
-                    placeholder: comp.placeholder ?? null,
-                    disabled: Boolean(comp.disabled),
-                    options: Array.isArray(comp.options)
-                        ? comp.options.map((o: any) => ({
-                            label: o.label ?? "",
-                            value: o.value ?? "",
-                            description: o.description ?? null
-                        }))
-                        : []
-                });
-            }
+    const walk = (comp: any, rowIdx: number) => {
+        if (!comp || typeof comp !== "object") return;
+        if (comp.type === 2) {
+            buttons.push({
+                row: rowIdx,
+                index: buttonIdx++,
+                label: comp.label ?? comp.emoji?.name ?? "",
+                customId: comp.customId ?? comp.custom_id ?? null,
+                style: comp.style ?? null,
+                disabled: Boolean(comp.disabled),
+                url: comp.url ?? null
+            });
+            return;
         }
-    });
+        if (comp.type === 3 || (comp.type >= 5 && comp.type <= 8)) {
+            selects.push({
+                row: rowIdx,
+                customId: comp.customId ?? comp.custom_id ?? null,
+                placeholder: comp.placeholder ?? null,
+                disabled: Boolean(comp.disabled),
+                options: Array.isArray(comp.options)
+                    ? comp.options.map((o: any) => ({
+                        label: o.label ?? "",
+                        value: o.value ?? "",
+                        description: o.description ?? null
+                    }))
+                    : []
+            });
+            return;
+        }
+        if (comp.type === 10 && typeof comp.content === "string" && comp.content.trim()) {
+            textParts.push(comp.content.trim());
+        }
+        if (Array.isArray(comp.components)) {
+            for (const child of comp.components) walk(child, rowIdx);
+        }
+        if (comp.accessory) {
+            walk(comp.accessory, rowIdx);
+        }
+    };
 
-    return { buttons, selects };
+    rows.forEach((row: any, rowIdx: number) => walk(row, rowIdx));
+
+    return { buttons, selects, componentText: textParts.join("\n") };
 }
 
 function serializeMessage(msg: Message) {
-    const { buttons, selects } = extractComponents(msg);
+    const { buttons, selects, componentText } = extractComponents(msg);
     const ts = (msg.timestamp as any)?.toISOString?.() ?? String(msg.timestamp ?? "");
     const editedTs = (msg.editedTimestamp as any)?.toISOString?.() ?? (msg.editedTimestamp ? String(msg.editedTimestamp) : null);
+    const embeds = (msg.embeds ?? []).map((e: any) => ({
+        title: e.rawTitle ?? e.title ?? null,
+        description: e.rawDescription ?? e.description ?? null,
+        url: e.url ?? null,
+        footer: e.footer?.text ?? null,
+        fields: Array.isArray(e.fields)
+            ? e.fields.map((f: any) => ({
+                name: f.rawName ?? f.name ?? "",
+                value: f.rawValue ?? f.value ?? ""
+            }))
+            : []
+    }));
+    const embedLines = embeds.flatMap(e => [
+        e.title,
+        e.description,
+        ...e.fields.map(f => `${f.name}: ${f.value}`),
+        e.footer
+    ].filter(Boolean) as string[]);
+    const renderedText = [
+        (msg.content ?? "").trim(),
+        ...embedLines,
+        componentText
+    ].filter(Boolean).join("\n");
 
     return {
         id: msg.id,
         channelId: msg.channel_id,
         author: serializeUser(msg.author),
         content: msg.content ?? "",
+        componentText,
+        renderedText,
         timestamp: ts,
         editedTimestamp: editedTs,
         pinned: Boolean(msg.pinned),
-        embeds: (msg.embeds ?? []).map((e: any) => ({
-            title: e.rawTitle ?? e.title ?? null,
-            description: e.rawDescription ?? e.description ?? null,
-            url: e.url ?? null,
-            footer: e.footer?.text ?? null,
-            fields: Array.isArray(e.fields)
-                ? e.fields.map((f: any) => ({
-                    name: f.rawName ?? f.name ?? "",
-                    value: f.rawValue ?? f.value ?? ""
-                }))
-                : []
-        })),
+        embeds,
         attachments: (msg.attachments ?? []).map((a: any) => ({
             id: a.id,
             filename: a.filename,
@@ -418,13 +475,18 @@ export function listDms(filter?: string, limit = 30) {
 }
 
 /**
- * Navigates to a Discord guild channel or DM channel.
+ * Navigates to a Discord guild channel or DM channel. Resolves guildId automatically if omitted.
  */
-export function openChannel(guildId: string, channelId: string) {
-    const path = `/channels/${encodeURIComponent(guildId)}/${encodeURIComponent(channelId)}`;
+export function openChannel(guildId: string | null | undefined, channelId: string) {
+    const cid = String(channelId || "").trim();
+    if (!cid) throw new Error("channel_id is required");
+    const resolvedGuildId = String(guildId || "").trim()
+        || ChannelStore?.getChannel?.(cid)?.guild_id
+        || "@me";
+    const path = `/channels/${encodeURIComponent(resolvedGuildId)}/${encodeURIComponent(cid)}`;
     if (NavigationRouter?.transitionTo) NavigationRouter.transitionTo(path);
     else location.href = "https://discord.com" + path;
-    return { url: "https://discord.com" + path, guildId, channelId };
+    return { url: "https://discord.com" + path, guildId: resolvedGuildId, channelId: cid };
 }
 
 /**
@@ -580,17 +642,21 @@ export async function readMessages(channelId?: string, limit = 20, before?: stri
 
 /**
  * Sends a message to a channel (defaults to current channel), optionally replying to a message ID.
+ * Uses waitForChannelReady=false for background channels and guards with a timeout so it won't hang after account switches.
  */
 export async function sendMessage(
     content: string,
     channelId?: string,
     replyToMessageId?: string,
-    mentionRepliedUser = false
+    mentionRepliedUser = false,
+    timeoutMs = 8000
 ) {
     const text = String(content || "");
     if (!text) throw new Error("content is required");
     const cid = resolveChannelId(channelId);
     const channel = ChannelStore?.getChannel?.(cid);
+    const isCurrentChannel = SelectedChannelStore?.getChannelId?.() === cid;
+    const beforeLastId = MessageStore?.getLastMessage?.(cid)?.id ?? null;
 
     const options: Record<string, any> = {};
     if (replyToMessageId) {
@@ -605,13 +671,171 @@ export async function sendMessage(
         };
     }
 
-    await sendDiscordMessage(cid, { content: text }, true, options);
+    const sendPromise = sendDiscordMessage(cid, { content: text }, isCurrentChannel, options);
+    const safeTimeout = Math.min(Math.max(Number(timeoutMs || 8000), 1000), 20000);
+    let timedOut = false;
+
+    await Promise.race([
+        sendPromise,
+        new Promise<void>(resolve => setTimeout(() => {
+            timedOut = true;
+            resolve();
+        }, safeTimeout))
+    ]);
+
     const last = MessageStore?.getLastMessage?.(cid);
+    const meId = UserStore?.getCurrentUser?.()?.id;
+    const sentMsg = (MessageStore?.getMessages?.(cid)?._array ?? [])
+        .slice(-10)
+        .reverse()
+        .find(m => m.id !== beforeLastId && (!meId || m.author?.id === meId) && (m.content ?? "") === text);
+
     return {
-        sent: true,
+        sent: timedOut ? "pending_or_sent" : true,
+        timedOut,
         channelId: cid,
+        sentMessageId: sentMsg?.id ?? null,
         latestMessage: last ? serializeMessage(last) : null
     };
+}
+
+/**
+ * High-level bot command helper: optional per-channel pacing, sends a message, waits for a fresh reply
+ * (matching content, embeds, and Components V2 text), flags cooldown (⏳) or captcha, and optionally clicks a button.
+ */
+export async function sendAndWaitReply(
+    content: string,
+    channelId?: string,
+    fromAuthorId?: string,
+    contains?: string,
+    timeoutMs = 12000,
+    confirmButton?: string,
+    minIntervalMs = 0,
+    replyToMessageId?: string,
+    mentionRepliedUser = false
+) {
+    const text = String(content || "");
+    if (!text) throw new Error("content is required");
+    const cid = resolveChannelId(channelId);
+    const timeout = Math.min(Math.max(Number(timeoutMs || 12000), 1000), 30000);
+    const minInterval = Math.min(Math.max(Number(minIntervalMs || 0), 0), 30000);
+    const needle = contains ? contains.toLowerCase() : null;
+    const meId = UserStore?.getCurrentUser?.()?.id ?? null;
+    const authorFilter = fromAuthorId ? String(fromAuthorId).trim() : null;
+
+    let pacedWaitMs = 0;
+    if (minInterval > 0) {
+        const lastAt = lastCommandAtByChannel.get(cid) ?? 0;
+        const elapsed = Date.now() - lastAt;
+        if (elapsed < minInterval) {
+            pacedWaitMs = minInterval - elapsed;
+            await new Promise(r => setTimeout(r, pacedWaitMs));
+        }
+    }
+
+    let sentMessageId: string | null = null;
+    let cooldownDetected = false;
+    let captchaDetected = false;
+    let matchedReply: any = null;
+    let done = false;
+
+    const matchReply = (ev: any): boolean => {
+        const msg = ev?.message;
+        if (!msg || msg.channel_id !== cid) return false;
+        if (meId && msg.author?.id === meId) {
+            if (!sentMessageId && (msg.content ?? "") === text) {
+                sentMessageId = msg.id;
+            }
+            return false;
+        }
+        if (sentMessageId && msg.id === sentMessageId) return false;
+        if (authorFilter && msg.author?.id !== authorFilter) return false;
+        const hay = buildSearchHaystack(msg);
+        if (CAPTCHA_RE.test(hay)) {
+            captchaDetected = true;
+            return true;
+        }
+        if (needle && !hay.toLowerCase().includes(needle)) return false;
+        return true;
+    };
+
+    const replyPromise = new Promise<any>(resolve => {
+        const cleanup = () => {
+            if (done) return;
+            done = true;
+            clearTimeout(timer);
+            FluxDispatcher.unsubscribe("MESSAGE_CREATE", onMessage);
+            FluxDispatcher.unsubscribe("MESSAGE_UPDATE", onMessage);
+            FluxDispatcher.unsubscribe("MESSAGE_REACTION_ADD", onReaction);
+        };
+
+        const onReaction = (ev: any) => {
+            if (ev?.channelId !== cid) return;
+            const emojiName = ev?.emoji?.name ?? "";
+            if (emojiName === "⏳" && (!sentMessageId || ev.messageId === sentMessageId)) {
+                cooldownDetected = true;
+                cleanup();
+                resolve(null);
+            }
+        };
+
+        const onMessage = (ev: any) => {
+            if (!matchReply(ev)) return;
+            const msg = ev.message;
+            cleanup();
+            const storeMsg = MessageStore?.getMessage?.(cid, msg.id);
+            matchedReply = storeMsg ? serializeMessage(storeMsg) : {
+                id: msg.id,
+                channelId: msg.channel_id,
+                author: serializeUser(msg.author),
+                content: msg.content ?? "",
+                componentText: extractComponentTextFromRaw(msg.components),
+                renderedText: buildSearchHaystack(msg)
+            };
+            resolve(matchedReply);
+        };
+
+        const timer = setTimeout(() => {
+            cleanup();
+            resolve(null);
+        }, timeout);
+
+        FluxDispatcher.subscribe("MESSAGE_CREATE", onMessage);
+        FluxDispatcher.subscribe("MESSAGE_UPDATE", onMessage);
+        FluxDispatcher.subscribe("MESSAGE_REACTION_ADD", onReaction);
+    });
+
+    lastCommandAtByChannel.set(cid, Date.now());
+    const sendRes = await sendMessage(text, cid, replyToMessageId, mentionRepliedUser, Math.min(timeout, 8000));
+    if (!sentMessageId && sendRes.sentMessageId) sentMessageId = sendRes.sentMessageId;
+
+    const reply = await replyPromise;
+    const result: Record<string, any> = {
+        sent: sendRes.sent,
+        channelId: cid,
+        sentMessageId,
+        pacedWaitMs,
+        cooldownDetected,
+        captchaDetected,
+        timedOut: !reply && !cooldownDetected,
+        reply
+    };
+
+    if (confirmButton && reply?.id && !cooldownDetected && !captchaDetected) {
+        await new Promise(r => setTimeout(r, 250));
+        const followUpPromise = waitForMessage(cid, authorFilter || reply.author?.id || undefined, undefined, Math.min(timeout, 10000));
+        try {
+            result.confirmed = clickMessageButton(reply.id, confirmButton, cid);
+            if (result.confirmed?.clicked) {
+                const fu = await followUpPromise;
+                result.followUp = fu;
+            }
+        } catch (err: any) {
+            result.confirmed = { clicked: false, error: err?.message ?? String(err) };
+        }
+    }
+
+    return result;
 }
 
 /**
@@ -740,10 +964,7 @@ export function waitForMessage(
             if (!msg || msg.channel_id !== cid) return;
             if (fromAuthorId && msg.author?.id !== fromAuthorId) return;
             if (needle) {
-                const hay = [
-                    msg.content ?? "",
-                    ...(msg.embeds ?? []).map((e: any) => `${e.title ?? ""} ${e.description ?? ""}`)
-                ].join(" ").toLowerCase();
+                const hay = buildSearchHaystack(msg).toLowerCase();
                 if (!hay.includes(needle)) return;
             }
             cleanup();
@@ -755,7 +976,9 @@ export function waitForMessage(
                     id: msg.id,
                     channelId: msg.channel_id,
                     author: serializeUser(msg.author),
-                    content: msg.content ?? ""
+                    content: msg.content ?? "",
+                    componentText: extractComponentTextFromRaw(msg.components),
+                    renderedText: buildSearchHaystack(msg)
                 }
             });
         };
